@@ -293,8 +293,10 @@ public:
     float db[N / 2];
 
 private:
+    // Work space of the FFT: part of the object (which the PSK31 app frees on
+    // exit), not static, so it takes no RAM outside that app.
+    float re[N], im[N];
     void compute() {
-        static float re[N], im[N];
         for (int i = 0; i < N; i++) {
             float w = 0.5f - 0.5f * (i < N / 2 ? cos_[i] : -cos_[i - N / 2]);
             re[i] = w * buf_[(pos_ + i) % N] / 32768.0f;

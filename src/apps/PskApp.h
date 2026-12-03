@@ -39,6 +39,8 @@ public:
         demod_.reset();
         spectrum_.reset();
         tx_.reset();
+        std::vector<uint16_t>().swap(rows_);        // the waterfall (16 KB): given back
+        std::vector<Line>().swap(lines_);
     }
 
     bool onBack() override {

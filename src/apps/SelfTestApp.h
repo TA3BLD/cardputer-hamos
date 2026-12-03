@@ -7,6 +7,7 @@
 #include "core/AprsIs.h"
 #include "core/Audio.h"
 #include "core/Ble.h"
+#include "core/PhoneApi.h"
 #include "core/Config.h"
 #include "core/Gps.h"
 #include "core/Lang.h"
@@ -139,7 +140,16 @@ private:
         if (!*rig::typeName()) add(T("Radio"), OFF, T("not set up"));
         else add(T("Radio"), rig::connected() ? OK : FAIL, rig::status());
         bool btWanted = config::get("mesh_ble", "0") == "1" || config::get("rig_type") == "ic705";
-        add("Bluetooth", btWanted ? OK : OFF, btWanted ? (ble::meshConnected() ? T("app connected") : std::string(T("visible as")) + " " + ble::meshName()) : T("off"));
+        if (btWanted && !ble::meshStatus().empty()) add("Bluetooth", FAIL, ble::meshStatus());
+        else if (!btWanted) add("Bluetooth", OFF, T("off"));
+        else {
+            std::string what = std::string(T("visible as")) + " " + ble::meshName();
+            if (ble::meshConnected())       // the app, its last config request and replies read / handed over
+                what = std::string(T("app")) + " " + std::to_string(phoneapi::lastConfigRequest()) + " " +
+                       std::to_string(ble::appRead()) + "/" + std::to_string(phoneapi::taken());
+            if (ble::ramUsed()) what += " " + std::to_string(ble::ramUsed() / 1024) + " KB";
+            add("Bluetooth", OK, what);
+        }
         if (config::get("grove_io") == "wx") add("BME280", weather::present() ? OK : FAIL, weather::status());
         int bat = M5Cardputer.Power.getBatteryLevel();
         add(T("Battery"), bat > 15 ? OK : FAIL, std::to_string(bat) + "%");

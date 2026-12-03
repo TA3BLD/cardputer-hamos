@@ -15,6 +15,94 @@ static bool mdnsStarted = false;
 static bool scanRunning = false;
 static bool resumeAfterScan = false;
 static std::vector<Network> found;
+// The network being joined (the chosen one, or a saved one in its place), and
+// the fallback: when the chosen network has not answered after a while, a
+// scan looks for the strongest other saved network in range.
+static std::string joiningSsid, joiningPass;
+static uint32_t joinStartMs = 0;
+static bool fallbackDone = false, fallbackScan = false;
+constexpr uint32_t kFallbackAfterMs = 20000;
+
+// ---- saved networks: wifi_s1..wifi_s5 / wifi_p1..wifi_p5 in config.txt ----
+constexpr int kSlots = 5;
+static std::vector<Saved> loadList() {
+    std::vector<Saved> l;
+    for (int i = 1; i <= kSlots; i++) {
+        std::string ssid = config::get("wifi_s" + std::to_string(i));
+        if (!ssid.empty()) l.push_back({ssid, config::get("wifi_p" + std::to_string(i))});
+    }
+    return l;
+}
+static void storeList(const std::vector<Saved>& l) {
+    for (int i = 1; i <= kSlots; i++) {
+        std::string k = std::to_string(i);
+        if ((size_t)i <= l.size()) {
+            config::set("wifi_s" + k, l[(size_t)i - 1].ssid);
+            config::set("wifi_p" + k, l[(size_t)i - 1].pass);
+        } else {
+            config::erase("wifi_s" + k);
+            config::erase("wifi_p" + k);
+        }
+    }
+}
+
+std::vector<Saved> saved() { return loadList(); }
+bool isSaved(const std::string& ssid) {
+    for (const Saved& n : loadList())
+        if (n.ssid == ssid) return true;
+    return false;
+}
+
+void remember(const std::string& ssid, const std::string& pass) {
+    if (ssid.empty()) return;
+    std::vector<Saved> l = loadList();
+    if (!l.empty() && l[0].ssid == ssid && l[0].pass == pass) return;     // nothing new
+    l.erase(std::remove_if(l.begin(), l.end(), [&](const Saved& n) { return n.ssid == ssid; }), l.end());
+    l.insert(l.begin(), {ssid, pass});                  // the newest first
+    if (l.size() > (size_t)kSlots) l.resize(kSlots);
+    storeList(l);
+    config::save();
+}
+
+void forget(const std::string& ssid) {
+    std::vector<Saved> l = loadList();
+    l.erase(std::remove_if(l.begin(), l.end(), [&](const Saved& n) { return n.ssid == ssid; }), l.end());
+    storeList(l);
+    if (config::get("wifi_ssid") == ssid) {             // it was the chosen one: the next saved one, or none
+        if (l.empty()) {
+            config::erase("wifi_ssid");
+            config::erase("wifi_pass");
+        } else {
+            config::set("wifi_ssid", l[0].ssid);
+            config::set("wifi_pass", l[0].pass);
+        }
+        config::save();
+        begin();
+    } else {
+        config::save();
+    }
+}
+
+void use(const std::string& ssid) {
+    for (const Saved& n : loadList())
+        if (n.ssid == ssid) {
+            config::set("wifi_ssid", n.ssid);
+            if (n.pass.empty()) config::erase("wifi_pass");
+            else config::set("wifi_pass", n.pass);
+            config::save();
+            begin();
+            return;
+        }
+}
+
+static void startJoin(const std::string& ssid, const std::string& pass) {
+    joiningSsid = ssid;
+    joiningPass = pass;
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(hostname().c_str());
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(ssid.c_str(), pass.c_str());
+}
 
 std::string hostname() {
     std::string h;
@@ -33,12 +121,20 @@ void begin() {
     if (mdnsStarted) MDNS.end();
     mdnsStarted = false;
     WiFi.disconnect();
+    fallbackDone = fallbackScan = false;
+    joinStartMs = 0;
+    if (!enabled()) {                   // switched off: the radio off too (Bluetooth then has it alone)
+        hasCredentials = false;
+        WiFi.mode(WIFI_OFF);
+        return;
+    }
     if (!hasCredentials) return;
-    WiFi.mode(WIFI_STA);
-    WiFi.setHostname(hostname().c_str());
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(ssid.c_str(), pass.c_str());
+    remember(ssid, pass);           // however it was set (Settings, WiFi app, setup, web): it is saved
+    joinStartMs = millis() | 1;
+    startJoin(ssid, pass);
 }
+
+bool enabled() { return config::get("wifi_on", "1") != "0"; }
 
 void off() {
     WiFi.disconnect();
@@ -61,6 +157,15 @@ void tick() {
         MDNS.end();
         mdnsStarted = false;
     }
+    // The chosen network has not answered for a while: look for another saved one (once per begin()).
+    if (hasCredentials && !connected() && joinStartMs && !fallbackDone && !scanRunning &&
+        millis() - joinStartMs > kFallbackAfterMs) {
+        fallbackDone = true;
+        if (loadList().size() > 1) {
+            fallbackScan = true;
+            scanStart();
+        }
+    }
     if (scanRunning) {
         int n = WiFi.scanComplete();
         if (n == WIFI_SCAN_RUNNING) return;
@@ -82,9 +187,21 @@ void tick() {
         }
         std::sort(found.begin(), found.end(), [](const Network& a, const Network& b) { return a.rssi > b.rssi; });
         WiFi.scanDelete();
+        if (fallbackScan) {                 // the chosen network did not answer: the strongest saved one in range
+            fallbackScan = false;
+            std::vector<Saved> l = loadList();
+            for (const Network& w : found) {
+                auto it = std::find_if(l.begin(), l.end(), [&](const Saved& n) { return n.ssid == w.ssid; });
+                if (it != l.end() && it->ssid != joiningSsid) {
+                    resumeAfterScan = false;
+                    startJoin(it->ssid, it->pass);
+                    break;
+                }
+            }
+        }
         if (resumeAfterScan) {
             resumeAfterScan = false;
-            if (!connected()) begin();      // back to trying the saved network
+            if (!connected() && !joiningSsid.empty()) startJoin(joiningSsid, joiningPass);   // back to trying it
         }
     }
 }
@@ -99,6 +216,11 @@ void scanStart() {
         resumeAfterScan = true;
     }
     scanRunning = WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING;
+    if (!scanRunning) {                 // the scan did not start: do not stay disconnected for it
+        fallbackScan = false;
+        if (resumeAfterScan && !joiningSsid.empty()) startJoin(joiningSsid, joiningPass);
+        resumeAfterScan = false;
+    }
 }
 bool scanning() { return scanRunning; }
 const std::vector<Network>& scanResults() { return found; }

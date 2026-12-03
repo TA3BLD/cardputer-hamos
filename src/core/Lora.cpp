@@ -3,9 +3,11 @@
 #include <RadioLib.h>
 #include <SPI.h>
 #include <cstdlib>
+#include <cstring>
 #include "Cap.h"
 #include "Config.h"
 #include "Keyer.h"
+#include "Lang.h"
 
 namespace lora {
 
@@ -19,10 +21,57 @@ static uint32_t txStartMs = 0;
 
 static void IRAM_ATTR onDio1() { irq = true; }
 
+// Is the cap's SX1262 there? A reset, then its version text ("SX1261 ...")
+// read over SPI, tried until `budgetMs` runs out. Without the cap RadioLib's
+// own search waits about 10 s (10 tries of up to 1 s), so it only runs once
+// the chip has answered here. The cap is plugged in some days and not others.
+static bool chipAnswers(uint32_t budgetMs) {
+#ifdef HAMOS_SIM
+    (void)budgetMs;
+    return true;
+#else
+    pinMode(cap::LORA_CS, OUTPUT);
+    digitalWrite(cap::LORA_CS, HIGH);
+    pinMode(cap::LORA_BUSY, INPUT);
+    pinMode(cap::LORA_RST, OUTPUT);
+    uint32_t start = millis();
+    while (millis() - start < budgetMs) {
+        digitalWrite(cap::LORA_RST, LOW);
+        delay(2);
+        digitalWrite(cap::LORA_RST, HIGH);
+        uint32_t t = millis();          // a present chip is ready (BUSY low) within a few ms
+        while (digitalRead(cap::LORA_BUSY) == HIGH && millis() - t < 50) delay(1);
+        char version[17] = {0};
+        SPI.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));
+        digitalWrite(cap::LORA_CS, LOW);
+        SPI.transfer(0x1D);             // read register 0x0320 (the version text): command, address, status
+        SPI.transfer(0x03);
+        SPI.transfer(0x20);
+        SPI.transfer(0x00);
+        for (int i = 0; i < 16; i++) version[i] = (char)SPI.transfer(0x00);
+        digitalWrite(cap::LORA_CS, HIGH);
+        SPI.endTransaction();
+        if (strncmp(version, "SX126", 5) == 0) return true;
+        delay(100);
+    }
+    return false;
+#endif
+}
+static bool capChecked = false, capFound = false;
+
 bool begin(const Settings& s) {
     isReady = transmitting = false;
     if (keyer::paddleUsesCapPins()) {   // no cap: the paddle has its pins
         lastError = "LoRa pins used by the paddle";
+        return false;
+    }
+    // Looked for once per start, at most 3 s: plug the cap in, then switch on.
+    if (!capChecked) {
+        capFound = chipAnswers(3000);
+        capChecked = true;
+    }
+    if (!capFound) {
+        lastError = T("No LoRa cap found (attach it and restart)");
         return false;
     }
     if (!radio) {

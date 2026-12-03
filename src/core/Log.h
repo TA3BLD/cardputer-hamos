@@ -13,6 +13,7 @@ constexpr size_t MAX_RECENT = 200;
 constexpr const char* kPath = "/HamOS/log.adi";
 
 void load();                                    // reads the file once; later calls do nothing
+void release();                                 // frees the recent list (load() reads it again)
 const std::vector<adif::Qso>& recent();         // oldest first, at most MAX_RECENT
 size_t total();                                 // contacts in the file
 bool add(const adif::Qso& q);                   // false if it could not be written to the SD card

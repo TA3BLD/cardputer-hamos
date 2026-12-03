@@ -22,6 +22,9 @@ void meshStop();
 bool meshConnected();               // an app is connected
 bool meshAdvertising();             // waiting for the phone app
 std::string meshName();             // the Bluetooth name the phone sees ("HamOS_1a2b")
+std::string meshStatus();           // why Bluetooth did not start ("" when it did, or was not asked)
+size_t ramUsed();                   // RAM the Bluetooth stack took when it started (0 when off)
+uint32_t appRead();                 // replies the Meshtastic app has read since it connected
 void tick();                        // from the main loop: moves data between the app and the mesh
 
 }  // namespace ble

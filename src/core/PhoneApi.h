@@ -15,5 +15,10 @@ uint32_t fromNum();                             // counts messages queued, for t
 void tick();                                    // forwards new mesh messages and nodes
 void reset();                                   // the app disconnected
 bool active();                                  // an app asked for the configuration since the last reset
+// For a status line: the last configuration request (69420 = settings only,
+// 69421 = node list only, as newer apps ask in two steps) and how many replies
+// the app has taken since it connected.
+uint32_t lastConfigRequest();
+uint32_t taken();
 
 }  // namespace phoneapi

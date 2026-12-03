@@ -27,6 +27,9 @@ public:
         sortByDistance();
     }
 
+    // Leaving: the list is read again next time.
+    void onExit() override { std::vector<Repeater>().swap(list_); }
+
     void onKey(const KeyEvent& k) override {
         if (ui::listNav(k, selected_, (int)list_.size())) { dirty = true; return; }
         if ((k.ch == 't' || k.ch == 'T') && !list_.empty()) {

@@ -4,6 +4,7 @@
 #include "Certs.h"
 #include "Net.h"
 #include "Storage.h"
+#include "System.h"
 
 namespace http {
 
@@ -52,10 +53,20 @@ private:
     bool stopped_ = false;
 };
 
+// Memory a connection needs before it starts. A secure (TLS) one takes about
+// 40 KB, 17 KB of it in one piece; started with less, the WiFi stack or the
+// TLS library runs dry half way and the device restarts.
+constexpr size_t kTlsFree = 48 * 1024, kTlsBlock = 22 * 1024, kPlainFree = 16 * 1024;
+
 Response run(const Request& r, Sink sink, void* ctx, void (*onSize)(long, void*)) {
     Response out;
     if (!net::connected()) {
         out.error = "No WiFi";
+        return out;
+    }
+    bool secure = r.url.rfind("https://", 0) == 0;
+    if (secure ? sys::freeHeap() < kTlsFree || sys::largestBlock() < kTlsBlock : sys::freeHeap() < kPlainFree) {
+        out.error = "Not enough memory";
         return out;
     }
     std::string url = r.url, method = r.method, body = r.body;
@@ -129,7 +140,7 @@ Response run(const Request& r, Sink sink, void* ctx, void (*onSize)(long, void*)
 struct Collect {
     std::string* body;
     size_t max;
-    bool tooLong = false;
+    bool tooLong = false, noMemory = false;
 };
 
 }  // namespace
@@ -145,12 +156,26 @@ Response fetch(const Request& r) {
                     c->tooLong = true;
                     return false;
                 }
+                // A growing string asks for one piece twice its size: stop
+                // with an error instead of failing that (which would restart).
+                size_t need = c->body->size() + n;
+                if (need > c->body->capacity()) {
+                    size_t want = need > 2 * c->body->capacity() ? need : 2 * c->body->capacity();
+                    if (want + 4096 > sys::largestBlock()) {
+                        c->noMemory = true;
+                        return false;
+                    }
+                }
                 c->body->append((const char*)d, n);
                 return true;
             },
             &c, nullptr);
     res.body.swap(out.body);
     if (c.tooLong && res.error.empty()) res.error = "Answer too long";
+    if (c.noMemory) {
+        res.error = "Not enough memory";
+        res.body.clear();
+    }
     return res;
 }
 

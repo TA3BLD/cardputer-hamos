@@ -53,6 +53,8 @@
 #include "apps/VoiceApp.h"
 #include "core/AprsIs.h"
 #include "core/Audio.h"
+#include "core/Flags.h"
+#include "core/Log.h"
 #include "core/Alarms.h"
 #include "core/Ble.h"
 #include "core/Cap.h"
@@ -216,6 +218,25 @@ static void noteActivity() {
     }
 }
 
+#ifndef HAMOS_SIM
+RTC_NOINIT_ATTR static uint32_t rtcPhase, rtcApp, rtcLowPhase;
+#else
+static uint32_t rtcPhase, rtcApp, rtcLowPhase;
+#endif
+static void noteHeap(uint32_t phase);      // the lowest free memory so far, and where
+// What was running, kept through a crash restart so restarts.txt can say where.
+enum Phase : uint32_t {
+    PH_NONE, PH_SETUP, PH_NET, PH_GPS, PH_MESH, PH_LORA_APRS, PH_WEB, PH_USB, PH_UPDATE, PH_PSKR, PH_BLE, PH_RANGE,
+    PH_WEATHER, PH_TRACKER, PH_MAILBOX, PH_EMERGENCY, PH_WATCH, PH_OPENINGS, PH_ALARMS, PH_APRSIS, PH_RIG, PH_WSJTX,
+    PH_AUDIO, PH_KEYER, PH_VOICE, PH_KEYS, PH_APP_TICK, PH_APP_DRAW, PH_SCREEN, PH_COUNT
+};
+static const char* const kPhaseNames[PH_COUNT] = {
+    "?", "start", "WiFi", "GPS", "mesh", "LoRa-APRS", "web interface", "USB link", "update check", "PSK Reporter",
+    "Bluetooth", "range test", "weather", "tracker", "mailbox", "emergency", "watch list", "band openings", "alarms",
+    "APRS-IS", "rig control", "WSJT-X link", "audio", "CW keyer", "voice keyer", "keyboard", "app", "app (drawing)",
+    "screen"};
+static uint32_t crashPhase = PH_NONE, crashApp = 0, crashLowPhase = PH_NONE;   // read at start, before this run overwrites them
+
 static uint32_t levelNoticeUntil = 0, levelSaveAt = 0;
 
 // An app that runs out of memory (std::bad_alloc) would restart the device:
@@ -245,9 +266,37 @@ template <class F> static void guarded(F f) {
     }
 }
 
+// A background service (WiFi, update check, APRS-IS...): its name is kept for
+// restarts.txt while it runs, and running out of memory in it skips that step
+// with a message instead of restarting the device.
+template <class F> static void service(Phase id, F f) {
+    rtcPhase = id;
+    try {
+        f();
+        noteHeap(id);
+    } catch (const std::bad_alloc&) {
+        static uint32_t lastMs = 0;
+        if (!lastMs || millis() - lastMs > 10000) {
+            lastMs = millis() | 1;
+            ui::setNotice(std::string(T("Not enough memory")) + ": " + kPhaseNames[id]);
+            levelNoticeUntil = millis() + 6000;
+            lastStatusMs = 0;
+        }
+    }
+}
+
+// On the home screen and in the app menu, memory that only apps use goes back:
+// the recent log list (up to 80 KB), the flag cache, the sound buffers.
+static void releaseIdleMemory() {
+    logbook::release();
+    flags::release();
+    audio::release();
+}
+
 static void switchTo(App* next) {
     guarded([] { current->onExit(); });
     current = next;
+    if (next == &homeApp || next == &launcher) releaseIdleMemory();
     guarded([] { current->onEnter(); });
     current->dirty = true;
     lastStatusMs = 0;   // refresh the title now
@@ -433,17 +482,33 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 // little memory was left, written to /HamOS/restarts.txt after a crash.
 RTC_NOINIT_ATTR static uint32_t rtcMagic, rtcUptimeS, rtcMinHeap;
 #endif
+static void noteHeap(uint32_t phase) {
+#ifndef HAMOS_SIM
+    size_t f = sys::freeHeap();
+    if (f < rtcMinHeap) {
+        rtcMinHeap = f;
+        rtcLowPhase = phase;
+    }
+#else
+    (void)phase;
+#endif
+}
 static uint32_t bootNoticeUntil = 0;
 
 static void noteRestart() {
 #ifndef HAMOS_SIM
     bool known = rtcMagic == 0x48414D53;
     if (sys::resetWasFault()) {
-        char line[96];
-        if (known)
-            snprintf(line, sizeof(line), "%s after %lu s, lowest free RAM %lu KB\n", sys::resetReason(),
-                     (unsigned long)rtcUptimeS, (unsigned long)(rtcMinHeap / 1024));
-        else
+        char line[160];
+        if (known) {
+            // where it happened: a service, or an app (by name)
+            std::string where = crashPhase < PH_COUNT ? kPhaseNames[crashPhase] : "?";
+            if ((crashPhase == PH_APP_TICK || crashPhase == PH_APP_DRAW || crashPhase == PH_KEYS) && crashApp < apps.size())
+                where += std::string(" ") + apps[crashApp]->name();
+            const char* low = crashLowPhase < PH_COUNT ? kPhaseNames[crashLowPhase] : "?";
+            snprintf(line, sizeof(line), "%s after %lu s, lowest free RAM %lu KB (after %s), in %s\n", sys::resetReason(),
+                     (unsigned long)rtcUptimeS, (unsigned long)(rtcMinHeap / 1024), low, where.c_str());
+        } else
             snprintf(line, sizeof(line), "%s\n", sys::resetReason());
         storage::appendFile("/HamOS/restarts.txt", line);
         ui::setNotice(std::string(T("Restarted")) + ": " + T(sys::resetReason()));
@@ -452,10 +517,28 @@ static void noteRestart() {
     rtcMagic = 0x48414D53;
     rtcUptimeS = 0;
     rtcMinHeap = sys::freeHeap();
+    rtcLowPhase = PH_SETUP;
 #endif
 }
 
+// How long each start step took and the memory left after it, written to
+// /HamOS/boot.txt (the last start): says which part is slow or takes the RAM.
+static std::string bootLog;
+static uint32_t bootMark = 0;
+static void bootStep(const char* what) {
+    uint32_t now = millis();
+    char b[64];
+    snprintf(b, sizeof(b), "%5lu ms  %3u KB free  %s\n", (unsigned long)(now - bootMark), (unsigned)(sys::freeHeap() / 1024), what);
+    bootLog += b;
+    bootMark = now;
+}
+
 void setup() {
+    crashPhase = rtcPhase;      // what the last run was doing (restarts.txt, if it crashed)
+    crashApp = rtcApp;
+    crashLowPhase = rtcLowPhase;
+    rtcPhase = PH_SETUP;
+    bootStep("before setup");
     updater::bootGuard();   // may switch back to the previous firmware after failed starts
     settingsApp.wifiApp = &wifiApp;
     homeApp.menu = &launcher;
@@ -466,14 +549,18 @@ void setup() {
     ui::begin();
     ui::textCentered(50, T("HamOS"), ui::C_TEXT, 3);
     ui::present();
+    bootStep("screen, keyboard");
 
     storage::begin();
     config::load();
     lang::reload();         // the language setting is known now
     noteRestart();
+    bootStep("SD card, settings");
     net::begin();
     gps::begin();
-    mesh::begin();
+    bootStep("WiFi, GPS");
+    mesh::begin();          // looks for the LoRa cap: at most 3 s without it
+    bootStep("mesh (LoRa cap)");
     rangetest::begin();
     logcast::begin();
     loraaprs::begin();
@@ -481,7 +568,15 @@ void setup() {
     rig::begin();
     weather::begin();
     wsjtxlink::begin();
-    if (config::get("mesh_ble", "0") == "1") ble::meshStart();
+    bootStep("APRS, radio, sensors");
+    if (config::get("mesh_ble", "0") == "1") {
+        ble::meshStart();
+        if (!ble::meshStatus().empty()) {           // e.g. not enough memory: said for 30 s
+            ui::setNotice(ble::meshStatus());
+            bootNoticeUntil = 30000;
+        }
+    }
+    bootStep("Bluetooth");
     emergency::begin();
     M5Cardputer.Display.setBrightness(brightness());
     noteActivity();
@@ -492,35 +587,51 @@ void setup() {
     std::string call = config::get("callsign");
     if (!call.empty()) ui::textCentered(85, T("73 de ") + call, ui::C_OK, 1.5);
     ui::present();
-    delay(800);
     M5Cardputer.Speaker.setVolume((uint8_t)atoi(config::get("volume", "160").c_str()));
     // First start: no callsign yet -> the setup wizard.
     if (config::get("callsign").empty() && config::get("setup_done") != "1") current = &setupApp;
     ui::setBuffered(true);      // the strip buffer for flicker-free drawing (7.5 KB)
     guarded([] { current->onEnter(); });
+    bootStep("first screen");
+    char total[32];
+    snprintf(total, sizeof(total), "%5lu ms  in all\n", (unsigned long)millis());
+    storage::writeFile("/HamOS/boot.txt", bootLog + total);
+}
+
+// The index of the open app (for restarts.txt).
+static uint32_t appIndex() {
+    for (size_t i = 0; i < apps.size(); i++)
+        if (apps[i] == current) return (uint32_t)i;
+    return 0xFFFF;
 }
 
 void loop() {
+    rtcApp = appIndex();
     M5Cardputer.update();
-    net::tick();
-    gps::tick();
-    mesh::tick();
-    loraaprs::tick();
-    web::tick();
-    usb::tick();
+    service(PH_NET, [] { net::tick(); });
+    service(PH_GPS, [] { gps::tick(); });
+    service(PH_MESH, [] { mesh::tick(); });
+    service(PH_LORA_APRS, [] { loraaprs::tick(); });
+    service(PH_WEB, [] { web::tick(); });
+    service(PH_USB, [] { usb::tick(); });
     bool idleScreen = current == &launcher || current == &homeApp;
-    updater::tick(idleScreen);
-    pskr::tick();
-    ble::tick();
-    rangetest::tick();
-    weather::tick();
-    tracker::tick();
-    mailbox::tick();
-    emergency::tick();
-    watch::tick(idleScreen);
-    openings::tick(idleScreen);
+    static uint32_t lastRelease = 0;            // also while waiting there (a background log entry loads the list)
+    if (idleScreen && millis() - lastRelease > 30000) {
+        lastRelease = millis();
+        releaseIdleMemory();
+    }
+    service(PH_UPDATE, [&] { updater::tick(idleScreen); });
+    service(PH_PSKR, [] { pskr::tick(); });
+    service(PH_BLE, [] { ble::tick(); });
+    service(PH_RANGE, [] { rangetest::tick(); });
+    service(PH_WEATHER, [] { weather::tick(); });
+    service(PH_TRACKER, [] { tracker::tick(); });
+    service(PH_MAILBOX, [] { mailbox::tick(); });
+    service(PH_EMERGENCY, [] { emergency::tick(); });
+    service(PH_WATCH, [&] { watch::tick(idleScreen); });
+    service(PH_OPENINGS, [&] { openings::tick(idleScreen); });
     // Watch list hits, band openings, alarms: a beep and a line in the status bar for 30 s.
-    {
+    service(PH_ALARMS, [] {
         static uint32_t infoUntil = 0;
         std::string info = watch::takeNotice();
         if (info.empty()) info = openings::takeNotice();
@@ -538,7 +649,8 @@ void loop() {
             if (emergency::state() != emergency::State::Active) ui::setNotice("");
             lastStatusMs = 0;
         }
-    }
+    });
+    rtcPhase = PH_NONE;
     // Emergency from any screen: hold the G0 side button for 2 seconds.
     static bool g0Held = false;
     if (M5Cardputer.BtnA.pressedFor(2000)) {
@@ -565,25 +677,30 @@ void loop() {
         emergencyApp.showAlerts();
         M5Cardputer.Speaker.tone(2200, 700);
     }
-    aprsis::tick();
-    rig::tick();
-    wsjtxlink::tick();
-    audio::tick();
-    keyer::tick();
-    voice::tick();
+    service(PH_APRSIS, [] { aprsis::tick(); });
+    service(PH_RIG, [] { rig::tick(); });
+    service(PH_WSJTX, [] { wsjtxlink::tick(); });
+    service(PH_AUDIO, [] { audio::tick(); });
+    service(PH_KEYER, [] { keyer::tick(); });
+    service(PH_VOICE, [] { voice::tick(); });
+    rtcPhase = PH_NONE;
     // Digital modes and APRS transmit through the speaker: key the radio meanwhile.
     static bool audioPtt = false;
     if (audio::transmitting() != audioPtt) {
         audioPtt = audio::transmitting();
         if (config::get("ptt_audio", "1") == "1") rig::ptt(audioPtt);
     }
+    rtcPhase = PH_KEYS;
     pollKeyboard();
 
     uint32_t now = millis();
+    rtcPhase = PH_APP_TICK;
+    rtcApp = appIndex();
     guarded([&] { current->onTick(now); });
+    rtcPhase = PH_NONE;
 #ifndef HAMOS_SIM
     rtcUptimeS = now / 1000;
-    if (sys::freeHeap() < rtcMinHeap) rtcMinHeap = sys::freeHeap();
+    noteHeap(PH_APP_TICK);
 #endif
     if (levelNoticeUntil && (int32_t)(now - levelNoticeUntil) > 0) {
         levelNoticeUntil = 0;
@@ -639,7 +756,11 @@ void loop() {
     }
     if (lastStatusMs == 0 || now - lastStatusMs >= 1000) {
         lastStatusMs = now ? now : 1;
-        ui::statusBar(current->name());
+        rtcPhase = PH_SCREEN;
+        try {
+            ui::statusBar(current->name());
+        } catch (const std::bad_alloc&) {   // no memory for this one: the next second tries again
+        }
     }
     if (current == &setupApp && setupApp.finished) {
         setupApp.finished = false;
@@ -650,8 +771,17 @@ void loop() {
     if (current == &launcher && homeAfter > 0 && now - lastKeyMs > (uint32_t)homeAfter * 1000) switchTo(&homeApp);
     if (current->dirty) {
         current->dirty = false;
+        rtcPhase = PH_APP_DRAW;
+        rtcApp = appIndex();
         guarded([] { current->draw(); });
+        noteHeap(PH_APP_DRAW);
     }
-    ui::present();      // one transfer of what changed: no flicker
+    rtcPhase = PH_SCREEN;
+    try {
+        ui::present();      // one transfer of what changed: no flicker
+    } catch (const std::bad_alloc&) {
+    }
+    noteHeap(PH_SCREEN);
+    rtcPhase = PH_NONE;
     delay(5);
 }

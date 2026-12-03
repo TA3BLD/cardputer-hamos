@@ -48,6 +48,13 @@ public:
         }
     }
 
+    // Leaving: the stations and labels of the last picture (rebuilt when drawn).
+    void onExit() override {
+        std::vector<Mark>().swap(marks_);
+        std::vector<Box>().swap(labels_);
+        selected_ = -1;
+    }
+
     void onKey(const KeyEvent& k) override {
         if (k.up()) view_.pan(0, 0.25);
         else if (k.down()) view_.pan(0, -0.25);

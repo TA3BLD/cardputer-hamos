@@ -21,6 +21,13 @@ uint32_t counter = 0;
 bool started = false;
 uint32_t messagesSeen = 0;             // mesh::messagesAdded() already forwarded
 std::map<uint32_t, uint32_t> nodesSent;     // id -> lastHeardMs sent to the app
+uint32_t lastRequest = 0, takenCount = 0;
+std::deque<uint32_t> fromAppIds;            // our packet ids of messages the app sent (it has its own copy)
+
+// Newer apps ask for the configuration in two steps, like the Meshtastic
+// firmware answers them: these want_config_id values mean "only the settings"
+// and "only the node list". Any other value: everything at once.
+constexpr uint32_t kOnlyConfig = 69420, kOnlyNodes = 69421;
 
 void queue(int field, const std::string& body) {
     PbWriter w;
@@ -38,12 +45,15 @@ void fieldFloat(PbWriter& w, int field, float f) {
 
 uint32_t unixNow() { return net::timeValid() ? (uint32_t)(net::utcMillis() / 1000) : 0; }
 
-std::string user(uint32_t id, const std::string& longName, const std::string& shortName) {
+// The app keeps each node's public key; a NodeInfo without the key it knows
+// shows as "public key mismatch". So other nodes' keys are passed on as heard.
+std::string user(uint32_t id, const std::string& longName, const std::string& shortName, const std::string& publicKey = "") {
     meshtastic::User u;
     u.id = meshtastic::nodeIdString(id);
     u.longName = longName;
     u.shortName = shortName;
     u.role = 0;
+    u.publicKey = publicKey;
     return meshtastic::encodeUser(u);
 }
 
@@ -51,7 +61,7 @@ std::string nodeInfo(const mesh::Node& n) {
     PbWriter w;
     w.fieldVarint(1, n.id);
     w.fieldBytes(2, user(n.id, n.longName.empty() ? mesh::nodeName(n.id) : n.longName,
-                         n.shortName.empty() ? mesh::nodeName(n.id, true) : n.shortName));
+                         n.shortName.empty() ? mesh::nodeName(n.id, true) : n.shortName, n.publicKey));
     if (n.hasPosition) {
         PbWriter p;
         p.fieldFixed32(1, (uint32_t)(int32_t)(n.lat * 1e7));     // sfixed32
@@ -83,8 +93,10 @@ int presetCode(const std::string& p) {
 
 void sendConfig(uint32_t configId) {
     out.clear();
+    lastRequest = configId;
+    bool settings = configId != kOnlyNodes, nodes = configId != kOnlyConfig;
     mesh::Stats st = mesh::stats();
-    {   // my_info
+    if (settings) {   // my_info
         PbWriter w;
         w.fieldVarint(1, mesh::myId());
         w.fieldVarint(8, 1);
@@ -93,9 +105,12 @@ void sendConfig(uint32_t configId) {
         w.fieldVarint(15, mesh::nodes().size() + 1);
         queue(3, w.out);
     }
-    {   // metadata
+    if (settings) {   // metadata
         PbWriter w;
-        w.fieldBytes(1, std::string("2.5.0.hamos-") + HAMOS_VERSION);
+        // The Meshtastic firmware version we answer as. The app warns (and offers
+        // to flash its firmware) below its minimum, 2.5.14 in its 2.7 versions;
+        // "mesh_app_fw" in config.txt sets another one should a later app want more.
+        w.fieldBytes(1, config::get("mesh_app_fw", "2.6.11") + ".hamos-" + HAMOS_VERSION);
         w.fieldVarint(2, 23);
         w.fieldVarint(4, 1);                // hasWifi
         w.fieldVarint(5, 1);                // hasBluetooth
@@ -106,10 +121,10 @@ void sendConfig(uint32_t configId) {
     queue(4, selfInfo());
     nodesSent.clear();
     for (const mesh::Node& n : mesh::nodes()) {
-        queue(4, nodeInfo(n));
-        nodesSent[n.id] = n.lastHeardMs;
+        if (nodes) queue(4, nodeInfo(n));
+        nodesSent[n.id] = n.lastHeardMs;    // settings only: the node step sends them
     }
-    {   // channel 0 (primary), the others disabled
+    if (settings) {   // channel 0 (primary), the others disabled
         std::string psk = config::get("mesh_psk", "AQ==");
         uint8_t raw[32];
         size_t rawLen = meshtastic::base64Decode(psk, raw, sizeof(raw));
@@ -129,7 +144,7 @@ void sendConfig(uint32_t configId) {
             queue(10, d.out);
         }
     }
-    {   // config: lora
+    if (settings) {   // config: lora
         PbWriter lora;
         lora.fieldVarint(1, 1);             // use_preset
         lora.fieldVarint(2, (uint64_t)presetCode(st.preset));
@@ -200,7 +215,12 @@ void fromApp(const std::string& packet) {
     if (decoded.empty() || !meshtastic::decodeData(decoded, d)) return;
     if (d.portnum != meshtastic::PORT_TEXT) return;         // positions, admin: not supported
     std::string err;
-    if (mesh::sendTextTo(d.payload, to, err) && id) ack(id);
+    uint32_t sentId = 0;
+    if (mesh::sendTextTo(d.payload, to, err, &sentId)) {
+        fromAppIds.push_back(sentId);
+        while (fromAppIds.size() > 16) fromAppIds.pop_front();
+        if (id) ack(id);
+    }
 }
 
 }  // namespace
@@ -223,6 +243,7 @@ bool nextFromRadio(std::string& m) {
     if (out.empty()) return false;
     m = out.front();
     out.pop_front();
+    takenCount++;
     return true;
 }
 
@@ -232,7 +253,11 @@ bool active() { return started; }
 void reset() {
     started = false;
     out.clear();
+    lastRequest = takenCount = 0;
 }
+
+uint32_t lastConfigRequest() { return lastRequest; }
+uint32_t taken() { return takenCount; }
 
 void tick() {
     if (!started) return;
@@ -240,8 +265,18 @@ void tick() {
     uint32_t added = mesh::messagesAdded();
     size_t fresh = added - messagesSeen;
     if (fresh > msgs.size()) fresh = msgs.size();
-    for (size_t i = msgs.size() - fresh; i < msgs.size(); i++)
-        if (!msgs[i].mine) queue(2, textPacket(msgs[i]));       // the app keeps its own copy of what it sent
+    for (size_t i = msgs.size() - fresh; i < msgs.size(); i++) {
+        const mesh::Message& m = msgs[i];
+        if (m.mine) {
+            // Sent from the app: it keeps its own copy. Typed on the Cardputer:
+            // the app shows it as ours in the channel. (Direct messages typed
+            // here are left out: the message does not record who they went to.)
+            bool fromApp = false;
+            for (uint32_t id : fromAppIds) fromApp |= id == m.packetId;
+            if (fromApp || m.direct) continue;
+        }
+        queue(2, textPacket(m));
+    }
     messagesSeen = added;
     for (const mesh::Node& n : mesh::nodes()) {
         auto it = nodesSent.find(n.id);

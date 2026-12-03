@@ -77,6 +77,14 @@ int main(int argc, char**) {
     auto hex = [](const std::string& b) { std::string o; char t[3]; for (unsigned char c : b) { snprintf(t, 3, "%02x", c); o += t; } return o; };
     CHECK(hex(plain) == "0801120c373320646520544133424c44");
     CHECK(hex(encodeUser(u)) == "0a09213132333435363738120c544133424c442048616d4f531a03424c4428ff013801");
+    {   // a node's public key (field 8, 32 bytes) goes through; any other length is not sent
+        User k = u;
+        k.publicKey = std::string(32, '\x5a');
+        User back;
+        CHECK(decodeUser(encodeUser(k), back) && back.publicKey == k.publicKey);
+        k.publicKey = "short";
+        CHECK(decodeUser(encodeUser(k), back) && back.publicKey.empty());
+    }
 
     Position p;
     p.hasLatLon = true; p.lat = 38.4237; p.lon = 27.1428; p.altitude = 120; p.time = 1794000000;

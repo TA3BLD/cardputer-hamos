@@ -33,10 +33,11 @@ for dir in strict old; do
   g++ -std=gnu++17 -Wall -Wextra -Wno-deprecated-declarations -DHAMOS_SIM -I $S/$dir -I ../../src -include $M -fsyntax-only ../../src/main.cpp ../../src/core/*.cpp 2>&1 | grep -E "error|warning" -A3 | head -20
   echo "check with $dir stubs done"
 done
-# The real (not simulator) Bluetooth and I2C code against the library's signatures
+# The real (not simulator) I2C code against the library's signatures. The
+# Bluetooth code (NimBLE) is checked by the PlatformIO build, against the real library.
 cd $R
-for f in Ble Weather; do
+for f in Weather; do
   g++ -std=gnu++17 -Wall -fsyntax-only -I tools/check/realcheck -I tools/sim/stubs -I src src/core/$f.cpp 2>&1 | grep -E "error" | head -10
 done
-echo "check of the BLE / I2C code done"
+echo "check of the I2C code done"
 rm -rf $S

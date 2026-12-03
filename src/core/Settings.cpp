@@ -8,6 +8,7 @@
 #include "Net.h"
 #include "Rig.h"
 #include "Weather.h"
+#include "Ui.h"
 #include "Wsjtx.h"
 
 namespace settings {
@@ -17,7 +18,10 @@ void apply(int what) {
     if (what & MESH) {
         mesh::begin();
         loraaprs::begin();
-        if (config::get("mesh_ble", "0") == "1") ble::meshStart();
+        if (config::get("mesh_ble", "0") == "1") {
+            ble::meshStart();
+            if (!ble::meshStatus().empty()) ui::setNotice(ble::meshStatus());   // e.g. not enough memory
+        }
         else ble::meshStop();
     }
     if (what & APRS) aprsis::begin();

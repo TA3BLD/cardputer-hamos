@@ -894,6 +894,51 @@ int main() {
         bool forwarded = false;
         while (phoneapi::nextFromRadio(f)) forwarded |= f.find("Telefona da gelsin") != std::string::npos;
         EXPECT(forwarded);
+        // Typed on the Cardputer: the app gets it too. Sent by the app: not echoed back.
+        std::string err;
+        EXPECT(mesh::sendTextTo("Klavyeden yazdim", mesh::BROADCAST, err));
+        {
+            meshtastic::Data d;
+            d.portnum = meshtastic::PORT_TEXT;
+            d.payload = "Telefondan yazdim";
+            meshtastic::PbWriter pkt;
+            pkt.fieldFixed32(2, mesh::BROADCAST);
+            pkt.fieldBytes(4, meshtastic::encodeData(d));
+            pkt.fieldFixed32(6, 777);
+            meshtastic::PbWriter to;
+            to.fieldBytes(1, pkt.out);
+            phoneapi::handleToRadio(to.out);
+        }
+        run(100);
+        bool typed = false, echoed = false;
+        while (phoneapi::nextFromRadio(f)) {
+            typed |= f.find("Klavyeden yazdim") != std::string::npos;
+            echoed |= f.find("Telefondan yazdim") != std::string::npos;
+        }
+        EXPECT(typed && !echoed);
+        phoneapi::reset();
+        // Newer apps ask in two steps: 69420 the settings only, then 69421 the node list only.
+        auto ask = [](uint32_t id, bool& myInfo, int& infos, int& channels, bool& complete) {
+            meshtastic::PbWriter w;
+            w.fieldVarint(3, id);
+            phoneapi::handleToRadio(w.out);
+            std::string m;
+            myInfo = complete = false;
+            infos = channels = 0;
+            while (phoneapi::nextFromRadio(m)) {
+                meshtastic::PbReader r(m);
+                while (r.next()) {
+                    if (r.field == 3) myInfo = true;
+                    if (r.field == 4) infos++;
+                    if (r.field == 10) channels++;
+                    if (r.field == 7 && r.value == id) complete = true;
+                }
+            }
+        };
+        ask(69420, myInfo, infos, channels, complete);
+        EXPECT(myInfo && infos == 1 && channels == 8 && complete);           // only our own node
+        ask(69421, myInfo, infos, channels, complete);
+        EXPECT(!myInfo && infos >= 3 && channels == 0 && complete && phoneapi::lastConfigRequest() == 69421);
         phoneapi::reset();
     }
 
@@ -1498,6 +1543,57 @@ int main() {
         EXPECT(audio::playing());
         tab();
         EXPECT(!audio::playing());
+        back();
+    }
+
+    // ---- WiFi: saved networks, choosing one, deleting, the fallback ----
+    {
+        auto open = [](const char* name) {
+            usb::handle(std::string("{\"id\":1,\"cmd\":\"app.open\",\"name\":\"") + name + "\"}");
+            run(200);
+        };
+        EXPECT(net::isSaved("HomeWiFi") && net::saved().size() == 1);     // joined at start: saved
+        open("WiFi");
+        key('s');
+        run(300);
+        // the scan, strongest first: HomeWiFi (saved, *), TA3BLD-shack, Cafe
+        key('.');
+        enter();                                    // TA3BLD-shack: not saved, asks for the password
+        type("shackpass");
+        enter();
+        run(300);
+        EXPECT(config::get("wifi_ssid") == "TA3BLD-shack" && net::ssid() == "TA3BLD-shack" && net::saved().size() == 2 &&
+               net::saved()[0].ssid == "TA3BLD-shack" && net::saved()[0].pass == "shackpass");
+        key('l');                                   // the saved networks
+        shot("wifi-saved");
+        key('.');
+        enter();                                    // HomeWiFi: chosen and joined, no password typed
+        run(300);
+        EXPECT(config::get("wifi_ssid") == "HomeWiFi" && config::get("wifi_pass") == "secret" && net::ssid() == "HomeWiFi");
+        // The chosen network is away: after 20 s the strongest other saved one in range is joined.
+        sim_wifi_away.insert("HomeWiFi");
+        net::begin();
+        run(1000);
+        EXPECT(!net::connected());
+        run(21000);
+        EXPECT(net::connected() && net::ssid() == "TA3BLD-shack" && config::get("wifi_ssid") == "HomeWiFi");
+        sim_wifi_away.clear();
+        net::begin();
+        run(500);
+        EXPECT(net::ssid() == "HomeWiFi");
+        // Deleting one
+        key('l');
+        key('.');
+        key('d');
+        key('y');
+        EXPECT(net::saved().size() == 1 && !net::isSaved("TA3BLD-shack") && config::get("wifi_ssid") == "HomeWiFi");
+        back();                                     // the status page
+        key('o');                                   // WiFi off: the radio off, the network stays saved
+        run(300);
+        EXPECT(!net::enabled() && !net::connected() && config::get("wifi_on") == "0" && net::isSaved("HomeWiFi"));
+        key('o');
+        run(300);
+        EXPECT(net::enabled() && net::connected() && net::ssid() == "HomeWiFi");
         back();
     }
 

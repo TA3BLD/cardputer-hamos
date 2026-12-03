@@ -38,8 +38,9 @@ struct Info {
 };
 
 // The app image of a release (written over the running firmware): named
-// hamOS_<version>.bin (hamOS_1_1.bin), or firmware.bin in older releases.
-// Not hamOS_0x0.bin: that is the complete image for address 0.
+// hamOS_<version>_APP.bin (from 1.2), hamOS_<version>.bin (1.0, 1.1) or
+// firmware.bin. Never one with "0x0" in its name: that is the complete image
+// for address 0 (hamOS_1_2_flash_at_0x0.bin, hamOS_0x0.bin).
 inline bool isAppAsset(const std::string& name) {
     if (name == "firmware.bin") return true;
     std::string n;

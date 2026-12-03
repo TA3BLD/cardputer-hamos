@@ -10,6 +10,7 @@
 #include <ctime>
 #include "AprsIs.h"
 #include "Ble.h"
+#include "PhoneApi.h"
 #include "Config.h"
 #include "Gps.h"
 #include "Log.h"
@@ -115,7 +116,10 @@ std::string status(int id, bool full) {
     w.kv("wifi", net::connected()).kv("ip", net::address()).kv("sd", storage::ready());
     w.kv("ssid", net::ssid()).kv("rssi", net::rssi()).kv("host", net::hostname() + ".local");
     w.kv("reset", sys::resetReason()).kv("resetFault", sys::resetWasFault()).kv("minHeap", (unsigned long)sys::minFreeHeap());
-    w.key("ble").obj().kv("on", config::get("mesh_ble", "0") == "1").kv("name", ble::meshName()).kv("app", ble::meshConnected()).end();
+    w.key("ble").obj().kv("on", config::get("mesh_ble", "0") == "1").kv("name", ble::meshName()).kv("app", ble::meshConnected())
+        .kv("ramKB", (unsigned long)(ble::ramUsed() / 1024)).kv("error", ble::meshStatus())
+        .kv("config", (unsigned long)phoneapi::lastConfigRequest()).kv("read", (unsigned long)ble::appRead())
+        .kv("handed", (unsigned long)phoneapi::taken()).end();
     w.key("gps").obj().kv("present", gps::present()).kv("fix", gps::hasFix());
     if (gps::hasFix()) w.kv("lat", gps::fix().lat).kv("lon", gps::fix().lon).kv("sats", gps::fix().satellites);
     w.end();

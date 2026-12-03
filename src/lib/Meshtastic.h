@@ -247,6 +247,7 @@ struct User {
     int hwModel = 255;      // PRIVATE_HW
     int role = 1;           // CLIENT_MUTE: HamOS does not relay other nodes' packets
     bool licensed = false;
+    std::string publicKey;  // 32 bytes (Curve25519), newer nodes; HamOS has none of its own
 };
 
 inline std::string encodeUser(const User& u) {
@@ -257,6 +258,7 @@ inline std::string encodeUser(const User& u) {
     w.fieldVarint(5, (uint64_t)u.hwModel);
     if (u.licensed) w.fieldVarint(6, 1);
     if (u.role) w.fieldVarint(7, (uint64_t)u.role);
+    if (u.publicKey.size() == 32) w.fieldBytes(8, u.publicKey);
     return w.out;
 }
 
@@ -272,6 +274,7 @@ inline bool decodeUser(const std::string& in, User& u) {
         else if (r.field == 5 && r.wire == 0) u.hwModel = (int)r.value;
         else if (r.field == 6 && r.wire == 0) u.licensed = r.value != 0;
         else if (r.field == 7 && r.wire == 0) u.role = (int)r.value;
+        else if (r.field == 8 && r.wire == 2) u.publicKey = r.bytes;
     }
     return r.ok();
 }

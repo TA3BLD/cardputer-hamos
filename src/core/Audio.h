@@ -27,5 +27,6 @@ void stopPlaying();                 // cancels what is playing
 void markTransmit();
 bool transmitting();
 void tick();
+void release();                     // gives the sound buffers back while nothing plays or records
 
 }  // namespace audio

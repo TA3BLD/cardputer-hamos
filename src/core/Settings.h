@@ -22,6 +22,7 @@ inline const std::vector<Field>& fields() {
             {"callsign", "Callsign", "", 10, true, false, settings::MESH | settings::APRS},
             {"grid", "Grid locator", "", 6, false, false, settings::NONE},
             {"utc_offset", "UTC offset (h)", "3", 5, false, false, settings::NONE},
+            {"wifi_on", "WiFi (0/1)", "1", 1, false, false, settings::WIFI},
             {"wifi_ssid", "WiFi SSID", "", 32, false, false, settings::WIFI},
             {"wifi_pass", "WiFi password", "", 63, false, true, settings::WIFI},
             {"web_on", "Web UI (0/1)", "0", 1, false, false, settings::NONE},

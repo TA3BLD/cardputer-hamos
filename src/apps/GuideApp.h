@@ -30,6 +30,14 @@ public:
         return true;
     }
 
+    // Leaving: the page and the index are read again next time.
+    void onExit() override {
+        std::vector<std::string>().swap(files_);
+        std::vector<std::string>().swap(titles_);
+        std::vector<Line>().swap(lines_);
+        open_ = false;
+    }
+
     void onKey(const KeyEvent& k) override {
         if (!open_) {
             if (k.enter && !files_.empty()) {

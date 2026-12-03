@@ -37,10 +37,12 @@ struct Splitter {
     }
 };
 
-void remember(const adif::Qso& q) {
+void remember(const adif::Qso& q, bool keep) {
     totalCount++;
-    recentQsos.push_back(q);
-    if (recentQsos.size() > MAX_RECENT) recentQsos.erase(recentQsos.begin());
+    if (keep) {
+        recentQsos.push_back(q);
+        if (recentQsos.size() > MAX_RECENT) recentQsos.erase(recentQsos.begin());
+    }
     if (const dxcc::Entity* e = dxcc::lookup(q.call)) entities.insert(e);
 }
 
@@ -50,7 +52,7 @@ void reload() {
     totalCount = 0;
     Splitter s;
     s.onPiece = [](const std::string& piece, void*) {
-        for (const adif::Qso& q : adif::parse(piece)) remember(q);
+        for (const adif::Qso& q : adif::parse(piece)) remember(q, true);
     };
     s.user = nullptr;
     storage::readChunks(kPath, Splitter::feed, &s);
@@ -72,6 +74,13 @@ struct Rewrite {
 
 void load() {
     if (!loaded) reload();
+}
+
+// The recent list takes about 400 bytes a contact (80 KB for 200): it is only
+// kept while an app uses it. The countries worked and the count stay.
+void release() {
+    std::vector<adif::Qso>().swap(recentQsos);
+    loaded = false;
 }
 
 const std::vector<adif::Qso>& recent() { return recentQsos; }
@@ -100,7 +109,7 @@ bool add(const adif::Qso& q) {
     if (addHook) addHook(q);
     std::string out = storage::exists(kPath) ? "" : adif::header();
     bool ok = storage::appendFile(kPath, out + adif::toRecord(q));
-    remember(q);
+    remember(q, loaded);
     return ok;
 }
 

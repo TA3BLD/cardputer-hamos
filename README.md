@@ -54,7 +54,7 @@ An amateur radio toolkit for the M5Stack Cardputer ADV (with or without the LoRa
 | Tracker | SmartBeaconing position beacons; mesh mailbox (store and forward) | GPS + LoRa |
 | Self test, Audio levels, Profiles, Setup wizard | Check every part; set mic and transmit levels; switch sets of settings; first start | |
 | Settings | Everything, editable on the device | |
-| WiFi | Network scan and join, signal, IP address and `hamos.local` name, web interface on/off | WiFi |
+| WiFi | On/off (O, or Settings `WiFi (0/1)`: off switches the radio off, which also leaves it to Bluetooth), network scan and join, up to 5 saved networks (choose which one to join, delete; if the chosen one does not answer within 20 s the strongest other saved one in range is joined), signal, IP address and `hamos.local` name, web interface on/off | WiFi |
 | Update | Checks GitHub for a new release; installs only after you confirm; returns to the old version if the new one fails to start | WiFi |
 | Emergency | SOS over mesh / LoRa-APRS / APRS-IS with repeats, status messages, safety timer, siren, light, battery saver, alerts for others' calls. Hold G0 for 2 s from anywhere | |
 
@@ -69,6 +69,8 @@ Copy the contents of the `sdcard` folder to the root of a FAT32 microSD card (ab
 | `/HamOS/config.txt` | Settings as `key=value`. The WiFi password and mesh key are stored in plain text. |
 | `/HamOS/log.adi` | The logbook (ADIF). `log.bak` is the copy from before the last delete. |
 | `/HamOS/mesh.txt` | Every mesh message sent or received |
+| `/HamOS/boot.txt` | How long each part of the last start took and the memory left after it |
+| `/HamOS/restarts.txt` | A line for every crash or watchdog restart: how long it ran, the lowest free memory |
 | `/HamOS/tle.txt` | Satellite orbit data |
 | `/HamOS/repeaters.csv` | Your repeater list: `name,MHz,shift,tone,lat,lon,note` (see `docs/repeaters-example.csv`) |
 | `/HamOS/guide/*.txt` | Guide pages; add your own (`# Title`, `## Heading`, `- bullet`, `> note`) |
@@ -94,7 +96,7 @@ Copy the contents of the `sdcard` folder to the root of a FAT32 microSD card (ab
 pio run -e cardputer-adv -t upload     # if no port shows up: hold G0 while plugging in
 ```
 
-`platformio.ini` pins the ESP32 platform to espressif32 6.10.0 (Arduino core 2.0.17; newer platforms move to core 3.x, which HamOS does not support yet) and RadioLib to 7.1.2 and needs M5Cardputer 1.1.0 or newer for the ADV. HamOS builds with both layouts of that library's keyboard state (1.1.1 moved Backspace, Esc and the arrows into new fields).
+`platformio.ini` pins the ESP32 platform to espressif32 6.10.0 (Arduino core 2.0.17; newer platforms move to core 3.x, which HamOS does not support yet) RadioLib to 7.1.2 and NimBLE-Arduino to 1.4.3 (Bluetooth), and needs M5Cardputer 1.1.0 or newer for the ADV. HamOS builds with both layouts of that library's keyboard state (1.1.1 moved Backspace, Esc and the arrows into new fields).
 
 ## Audio
 
@@ -176,16 +178,18 @@ The link is newline-separated JSON over the USB serial port (`src/core/Usb.h` li
 
 ## Meshtastic app over Bluetooth
 
-With "Meshtastic app BT" = 1 the official Meshtastic app (phone or PC) connects to HamOS like to any Meshtastic node ("HamOS_xxxx"): nodes, positions, channel, messages both ways. `tools/sim/mesh_app_check.py` checks this with the Meshtastic Python client against the simulator.
+With "Meshtastic app BT" = 1 the official Meshtastic app (phone or PC) connects to HamOS like to any Meshtastic node ("HamOS_xxxx", no PIN): nodes, positions, channel, messages both ways. Set the region, preset, channel and names in HamOS (Settings or the web interface); changes made in the app are not applied. HamOS answers the app as Meshtastic firmware 2.6.11 (the app's minimum is 2.5.14; `mesh_app_fw=` in `config.txt` sets another version). **Never start a firmware update from the Meshtastic app**: it would try to write Meshtastic over HamOS. `tools/sim/mesh_app_check.py` checks the protocol with the Meshtastic Python client against the simulator.
+
+Bluetooth uses the NimBLE stack, which needs much less RAM than the ESP32's built-in one, so it runs together with WiFi. It only starts with enough free memory; otherwise the status bar and Self test say "Not enough memory for Bluetooth" instead of the device running out of memory. Switching it off gives the memory back.
 
 ## Installing and updating
 
-Each [release](../../releases) has two files:
+Each [release](../../releases) has two files. **Pick the right one: the wrong one does not start.**
 
 | File | Use |
 |---|---|
-| `hamOS_0x0.bin` | The complete image for a first install: write it at address `0x0`, e.g. `esptool.py --chip esp32s3 write_flash 0x0 hamOS_0x0.bin` (if no port shows up, hold G0 while plugging in), with a web flasher in Chrome/Edge (ESP Web Tools, `tools/flasher/index.html`) or M5Burner. |
-| `hamOS_<version>.bin` (e.g. `hamOS_1_1.bin`) | The app only, for updates: the Update app on the device finds it by itself; also for the web interface, the PC panel and an SD card launcher (install from SD). |
+| `hamOS_<version>_APP.bin` (e.g. `hamOS_1_2_APP.bin`) | **For an SD card launcher (install from SD) and for updates**: the Update app on the device finds it by itself; also the web interface and the PC panel. |
+| `hamOS_<version>_flash_at_0x0.bin` | **Only for a first install with a flasher**, written at address `0x0`: `esptool.py --chip esp32s3 write_flash 0x0 hamOS_1_2_flash_at_0x0.bin` (if no port shows up, hold G0 while plugging in), a web flasher in Chrome/Edge (ESP Web Tools, `tools/flasher/index.html`) or M5Burner. Not for a launcher. |
 
 - Making the release files: `pio run -e cardputer-adv && sh tools/release.sh` writes both to `dist/v<version>/`. The version is in `src/core/Version.h`; the tag is `v` + that version (`v1.1.0`).
 - GitHub Actions (`.github/workflows/build.yml`) can do the same for a tag `vX.Y.Z` (build, tests, release); `pages.yml` puts the installer on GitHub Pages.
@@ -206,11 +210,12 @@ LoRa + GNSS cap wiring, from the Meshtastic firmware's Cardputer ADV board defin
 | GNSS to ESP32 / ESP32 to GNSS, 115200 baud | 15 / 13 |
 | I/O expander (Cap LoRa-1262 only), I2C 0x43 | SDA 8, SCL 9; P0 antenna switch, P1 GNSS LNA |
 
-The radio starts with a 1.8 V TCXO and falls back to a crystal if that fails; `lora_tcxo=` in `config.txt` overrides it.
+The cap can be plugged in or left off: at start HamOS looks for its radio for at most 3 s, and without it the mesh screen says "No LoRa cap found" and everything else works. Plug the cap in (or take it off) with the power off; it is looked for again at the next start. The radio starts with a 1.8 V TCXO and falls back to a crystal if that fails; `lora_tcxo=` in `config.txt` overrides it.
 
 ## Known limits
 
-- **RTTY and CW decoding did not decode anything in the first test on the device** (SSTV receive works well over the same microphone path). Under investigation; it may be levels or tone settings.
+- **RTTY and CW decoding did not decode anything in the first test on the device** (SSTV receive works well over the same microphone path). The likely cause is found: both decoders ignore signals below a fixed level (RTTY about -40 dBFS, CW about -47 dBFS), which sound picked up by the microphone often is. Not fixed yet.
+- With WiFi and the Meshtastic app both on, the Bluetooth link to the phone can drop now and then and reconnect (WiFi and Bluetooth share one radio); switching WiFi off (WiFi app, O) helps.
 - The logbook list and dupe check cover the newest 200 contacts; the new-country check covers the whole log.
 - The country table has about 150 common entities, not the full DXCC list.
 - Loading solar or orbit data and connecting to the cluster, APRS-IS or rigctld block the keyboard for a few seconds.
@@ -230,9 +235,9 @@ On a PC, without hardware:
 - **Unit tests** (`test/host/`) for everything in `src/lib`.
 - **Simulator** (`tools/sim/`): the real app code runs against stand-in hardware, driven by a script with end-to-end checks (a complete FT8 contact, an SSTV picture received and one sent, PSK31 tuned, read and answered, mesh, APRS-IS and LoRa-APRS, logging, keyboard), and renders the screenshots.
 - **PC panel**: a browser test (Playwright) drives the page against the simulated device, through the PC program and over the simulated WiFi server: screen mirror, keyboard, apps, log, mesh, APRS, file upload and download, settings, status.
-- **Library interfaces** checked against the M5Cardputer, M5Unified, M5GFX, RadioLib 7.1.2 and Arduino-ESP32 headers; sources compiled with Arduino's macros defined to catch name collisions.
+- **Library interfaces** checked against the M5Cardputer, M5Unified, M5GFX, RadioLib 7.1.2, NimBLE-Arduino 1.4.3 and Arduino-ESP32 headers (the Bluetooth code by the PlatformIO build); sources compiled with Arduino's macros defined to catch name collisions.
 
-On the device: it builds with PlatformIO and runs on the Cardputer ADV; SSTV receive works well. Not yet verified on the device or on air: most of the other apps, real microphone and speaker levels for the digital modes, the cap's TCXO voltage, the default DX cluster address.
+On the device: it builds with PlatformIO and runs on the Cardputer ADV; SSTV receive works well; the Meshtastic phone app connects over Bluetooth and messages go both ways; a paddle and a straight key work in Morse practice; WiFi and Bluetooth run together (about 80 KB of RAM left). Not yet verified on the device or on air: most of the other apps, real microphone and speaker levels for the digital modes, the cap's TCXO voltage, the default DX cluster address.
 
 ## Data and licences
 

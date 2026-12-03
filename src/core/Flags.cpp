@@ -1,6 +1,7 @@
 #include "Flags.h"
 #include <cstring>
 #include <string>
+#include <vector>
 #include "Storage.h"
 #include "Ui.h"
 
@@ -9,14 +10,15 @@ namespace flags {
 namespace {
 
 // The small flags of the last few countries drawn stay in memory: lists
-// redraw often and SD reads are slow.
+// redraw often and SD reads are slow. The cache (7 KB) is made on first use
+// and given back by release() when the home screen or the app menu opens.
 struct Cached {
     char iso[8];
     bool present;
     uint16_t pixels[SMALL_W * SMALL_H];
     uint32_t used;
 };
-Cached cache[20];
+std::vector<Cached> cache;
 uint32_t useCounter = 0;
 
 bool load(const char* folder, const char* iso, int w, int h, uint16_t* pixels) {
@@ -31,7 +33,8 @@ bool load(const char* folder, const char* iso, int w, int h, uint16_t* pixels) {
 }  // namespace
 
 bool drawSmall(const char* iso, int x, int y) {
-    if (!iso || !*iso || strlen(iso) >= sizeof(cache[0].iso)) return false;
+    if (!iso || !*iso || strlen(iso) >= sizeof(Cached::iso)) return false;
+    if (cache.empty()) cache.resize(20);        // all slots empty (used = 0)
     Cached* hit = nullptr;
     for (Cached& c : cache)
         if (c.used && strcmp(c.iso, iso) == 0) hit = &c;
@@ -48,10 +51,13 @@ bool drawSmall(const char* iso, int x, int y) {
 }
 
 bool drawLarge(const char* iso, int x, int y) {
-    static uint16_t pixels[LARGE_W * LARGE_H];
-    if (!iso || !*iso || !load("l", iso, LARGE_W, LARGE_H, pixels)) return false;
-    ui::image(x, y, LARGE_W, LARGE_H, pixels);
+    if (!iso || !*iso) return false;
+    std::vector<uint16_t> pixels(LARGE_W * LARGE_H);     // only while drawing (ui::image keeps a copy if it needs one)
+    if (!load("l", iso, LARGE_W, LARGE_H, pixels.data())) return false;
+    ui::image(x, y, LARGE_W, LARGE_H, pixels.data());
     return true;
 }
+
+void release() { std::vector<Cached>().swap(cache); }
 
 }  // namespace flags

@@ -218,6 +218,7 @@ void onPacket(const uint8_t* data, size_t len, float rssi, float snr) {
         if (decodeUser(d.payload, u)) {
             node.longName = u.longName;
             node.shortName = u.shortName;
+            if (u.publicKey.size() == 32) node.publicKey = u.publicKey;
         }
         if (d.wantResponse && millis() - lastNodeInfoReplyMs > 60000) {
             lastNodeInfoReplyMs = millis();

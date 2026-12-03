@@ -1,6 +1,7 @@
 #include "Ui.h"
 #include <M5Cardputer.h>
 #include <algorithm>
+#include <new>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +68,24 @@ static bool overlaps(int ax, int ay, int aw, int ah, int bx, int by, int bw, int
     return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
 }
 
+// Room for `more` ops and one region, made before adding them, so that the
+// adding itself cannot fail (moving an op in does not allocate). False when
+// the memory is not there: then the drawing goes straight to the display.
+static bool roomFor(size_t more) {
+    try {
+        if (ops.size() + more > ops.capacity()) ops.reserve(ops.size() + more + 16);
+        if (regions.size() == regions.capacity()) regions.reserve(regions.size() + 4);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+static void drawDirect(const Op& o) {      // out of memory: what is collected goes out, then this
+    present_();
+    rasterize(lcd(), o, 0);
+    enabled = false;                       // until the end of this main loop
+}
+
 static void emit(Op&& o) {
     if (!strip || !enabled) {
         rasterize(lcd(), o, 0);
@@ -79,8 +98,9 @@ static void emit(Op&& o) {
     }
     // A large fill outside the regions starts a new one (nothing goes out yet).
     if (o.kind == OP_FILL && !within && o.bw * o.bh >= W * 8 && regions.size() < 24) {
+        if (!roomFor(1)) return drawDirect(o);
         Region r{o.bx, o.by, o.bw, o.bh, o.color, ops.size()};
-        if (touching) ops.push_back(o);     // so the older regions under it show it too
+        if (touching) ops.push_back(o);     // so the older regions under it show it too (a fill: nothing to copy)
         regions.push_back(r);
         return;
     }
@@ -93,6 +113,15 @@ static void emit(Op&& o) {
         present_();
         if (within) rasterize(lcd(), o, 0);
         enabled = false;                    // until the end of this main loop
+        return;
+    }
+    if (!roomFor(1)) {
+        if (within) {
+            drawDirect(o);              // it was not drawn yet
+        } else {
+            present_();                 // already on the display; send the rest too
+            enabled = false;
+        }
         return;
     }
     opBytes += bytes;

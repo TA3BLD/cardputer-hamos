@@ -42,6 +42,13 @@ public:
         return true;
     }
 
+    // Leaving: the orbit list and passes (several KB) are read again next time.
+    void onExit() override {
+        std::vector<Entry>().swap(entries_);
+        std::vector<sgp4::Pass>().swap(passes_);
+        loaded_ = false;
+    }
+
     void onKey(const KeyEvent& k) override {
         if (open_) {
             if (k.ch == 'c' || k.ch == 'C') {

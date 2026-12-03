@@ -2,6 +2,11 @@
 #include <Arduino.h>
 #include <deque>
 #include <string>
+#ifndef HAMOS_SIM
+// Before Lang.h: NimBLE's templates use T() themselves, which the T("...")
+// translation macro would take over.
+#include <NimBLEDevice.h>
+#endif
 #include "Lang.h"
 #include "PhoneApi.h"
 #include "lib/Cat.h"
@@ -38,55 +43,91 @@ void meshStop() {}
 bool meshConnected() { return phoneapi::active(); }
 bool meshAdvertising() { return false; }
 std::string meshName() { return "HamOS_5a3c"; }
+std::string meshStatus() { return ""; }
+size_t ramUsed() { return 0; }
+uint32_t appRead() { return phoneapi::taken(); }
 void tick() { phoneapi::tick(); }
 }  // namespace ble
 
 #else
-#include <BLE2902.h>
-#include <BLEDevice.h>
-#include <BLESecurity.h>
+// NimBLE instead of the built-in (Bluedroid) BLE library: about half the RAM,
+// so Bluetooth, WiFi and the apps fit together; it can also be switched off
+// again and gives its memory back. (NimBLEDevice.h is included at the top.)
+#include <mutex>
+#include "System.h"
+
+// Arduino's start-up frees the Bluetooth controller's memory for good unless
+// btInUse() says yes; it is defined weakly twice in the core (true and false),
+// so which one is linked would depend on the link order. Settled here.
+extern "C" bool btInUse() { return true; }
 
 namespace ble {
 
 namespace {
 
+// Bluetooth callbacks run in the Bluetooth task: the queues they share with the
+// main loop are guarded by a mutex (not a spinlock: they allocate memory).
+std::mutex mtx;
 bool stackUp = false;
-portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+std::string stackError;
 std::deque<uint8_t> rx;
 volatile Link state = Link::Off;
 volatile bool wanted = false, granted = false, disconnected = false;
 volatile int pairReply = -1;
-BLEClient* client = nullptr;
-BLERemoteCharacteristic* chr = nullptr;
+NimBLEClient* client = nullptr;
+NimBLERemoteCharacteristic* chr = nullptr;
 TaskHandle_t task = nullptr;
 std::string statusText;
 uint16_t chunk = 20;
 
 char deviceName[16] = "";
 
+// RAM the Bluetooth stack needs to start with room to spare for the rest,
+// and what must still be free once it runs (WiFi, the web interface and the
+// screen need it; below that the device runs out of memory). If less is left,
+// Bluetooth goes off again by itself.
+constexpr size_t kStackRam = 60 * 1024, kKeepFree = 40 * 1024;
+size_t heapBefore = 0, stackCost = 0;
+const char* noMemory() { return T("Not enough memory for Bluetooth: turn WiFi or Web UI off"); }
+
 // The name ends in "_" and four hex digits like a Meshtastic node, which the
 // Meshtastic apps look for.
-void stack() {
-    if (stackUp) return;
+bool stack() {
+    if (stackUp) return true;
+    if (sys::freeHeap() < kStackRam) {
+        stackError = noMemory();
+        return false;
+    }
+    heapBefore = sys::freeHeap();
     snprintf(deviceName, sizeof(deviceName), "HamOS_%04x", (unsigned)(ESP.getEfuseMac() >> 32 & 0xFFFF));
-    BLEDevice::init(deviceName);
+    NimBLEDevice::init(deviceName);
+    if (!NimBLEDevice::getInitialized()) {
+        stackError = T("Bluetooth did not start");
+        return false;
+    }
+    NimBLEDevice::setMTU(512);
+    // Phones bond with the node: allowed without a PIN ("just works"; the
+    // Cardputer shows no pairing dialog).
+    NimBLEDevice::setSecurityAuth(true, false, true);
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+    stackError.clear();
     stackUp = true;
+    return true;
 }
 
-void onNotify(BLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
+void onNotify(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
     int r = cat::ic705::handshakeReply(d, n);
     if (r == 0x64) { granted = true; return; }
     if (r == 0x63 && n >= 6) { pairReply = d[4]; return; }
     if (r) return;
-    portENTER_CRITICAL(&mux);
+    std::lock_guard<std::mutex> lock(mtx);
     for (size_t i = 0; i < n; i++) rx.push_back(d[i]);
     while (rx.size() > 2048) rx.pop_front();
-    portEXIT_CRITICAL(&mux);
 }
 
-class Callbacks : public BLEClientCallbacks {
-    void onConnect(BLEClient*) override {}
-    void onDisconnect(BLEClient*) override {
+class Callbacks : public NimBLEClientCallbacks {
+    void onConnect(NimBLEClient*) override {}
+    void onDisconnect(NimBLEClient*) override {
         disconnected = true;
         granted = false;
     }
@@ -94,12 +135,12 @@ class Callbacks : public BLEClientCallbacks {
 Callbacks callbacks;
 
 void write(const std::vector<uint8_t>& v) {
-    if (chr) chr->writeValue((uint8_t*)v.data(), v.size(), false);
+    if (chr) chr->writeValue(v.data(), v.size(), false);
 }
 
 // Looks for the radio, connects, says hello; then waits while it stays connected.
 void run(void*) {
-    BLEUUID service(cat::ic705::kService), characteristic(cat::ic705::kChar);
+    NimBLEUUID service(cat::ic705::kService), characteristic(cat::ic705::kChar);
     while (wanted) {
         if (state == Link::Ready && !disconnected) {
             vTaskDelay(pdMS_TO_TICKS(500));
@@ -109,29 +150,28 @@ void run(void*) {
         if (client) {
             if (client->isConnected()) client->disconnect();
         } else {
-            client = BLEDevice::createClient();
-            client->setClientCallbacks(&callbacks);
+            client = NimBLEDevice::createClient();
+            client->setClientCallbacks(&callbacks, false);
         }
         disconnected = false;
         granted = false;
         pairReply = -1;
         state = Link::Searching;
         statusText = T("Looking for the IC-705...");
-        BLEScan* scan = BLEDevice::getScan();
+        NimBLEScan* scan = NimBLEDevice::getScan();
         scan->setActiveScan(true);
-        BLEScanResults found = scan->start(5, false);
-        BLEAdvertisedDevice* radio = nullptr;
-        static BLEAdvertisedDevice keep;
-        for (int i = 0; i < found.getCount(); i++) {
-            BLEAdvertisedDevice d = found.getDevice(i);
+        NimBLEScanResults found = scan->start(5, false);
+        NimBLEAddress radio;
+        bool seen = false;
+        for (int i = 0; i < found.getCount() && !seen; i++) {
+            NimBLEAdvertisedDevice d = found.getDevice(i);
             if (d.haveServiceUUID() && d.isAdvertisingService(service)) {
-                keep = d;
-                radio = &keep;
-                break;
+                radio = d.getAddress();
+                seen = true;
             }
         }
         scan->clearResults();
-        if (!radio) {
+        if (!seen) {
             statusText = T("IC-705 not found: Bluetooth on?");
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
@@ -143,18 +183,17 @@ void run(void*) {
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
-        client->setMTU(185);
         uint16_t mtu = client->getMTU();
         chunk = mtu > 23 ? mtu - 3 : 20;
-        BLERemoteService* svc = client->getService(service);
-        BLERemoteCharacteristic* c = svc ? svc->getCharacteristic(characteristic) : nullptr;
+        NimBLERemoteService* svc = client->getService(service);
+        NimBLERemoteCharacteristic* c = svc ? svc->getCharacteristic(characteristic) : nullptr;
         if (!c) {
             client->disconnect();
             statusText = T("IC-705 serial service missing");
             vTaskDelay(pdMS_TO_TICKS(5000));
             continue;
         }
-        if (c->canNotify()) c->registerForNotify(onNotify);
+        if (c->canNotify()) c->subscribe(true, onNotify);
         chr = c;
         state = Link::Pairing;
         statusText = T("Pairing: on the radio allow HamOS");
@@ -187,9 +226,13 @@ void run(void*) {
 
 void ic705Start() {
     if (wanted) return;
-    stack();
+    if (!stack()) {
+        statusText = stackError;
+        return;
+    }
     wanted = true;
     if (!task) xTaskCreatePinnedToCore(run, "ic705", 6144, nullptr, 1, &task, 0);
+    stackCost = heapBefore > sys::freeHeap() ? heapBefore - sys::freeHeap() : 0;
 }
 
 void ic705Stop() { wanted = false; }
@@ -200,19 +243,18 @@ bool ic705Write(const uint8_t* d, size_t n) {
     if (state != Link::Ready || !chr) return false;
     for (size_t off = 0; off < n; off += chunk) {
         size_t len = n - off < chunk ? n - off : chunk;
-        chr->writeValue((uint8_t*)d + off, len, false);
+        chr->writeValue(d + off, len, false);
     }
     return true;
 }
 
 size_t ic705Read(uint8_t* buf, size_t max) {
     size_t n = 0;
-    portENTER_CRITICAL(&mux);
+    std::lock_guard<std::mutex> lock(mtx);
     while (n < max && !rx.empty()) {
         buf[n++] = rx.front();
         rx.pop_front();
     }
-    portEXIT_CRITICAL(&mux);
     return n;
 }
 
@@ -227,138 +269,174 @@ const char* kFromNum = "ed9da18b-a800-4f66-a670-aa48a4fc4ea5";
 
 bool meshUp = false;
 volatile bool appConnected = false, appLeft = false;
-BLEServer* server = nullptr;
-BLECharacteristic* fromNumChar = nullptr;
-std::deque<std::string> toDevice, toApp;        // guarded by mux
+NimBLEServer* server = nullptr;
+NimBLECharacteristic* fromNumChar = nullptr;
+std::deque<std::string> toDevice, toApp;        // guarded by mtx
 uint32_t notifiedNum = 0;
+volatile uint32_t appReads = 0;                 // replies the app has read since it connected
+constexpr size_t kToAppMax = 24;                // handed over as the app reads, never dropped
 
-class ServerCb : public BLEServerCallbacks {
-    void onConnect(BLEServer*) override { appConnected = true; }
-    void onDisconnect(BLEServer*) override {
+class ServerCb : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer*) override { appConnected = true; }
+    void onDisconnect(NimBLEServer*) override {
         appConnected = false;
         appLeft = true;
     }
 };
-class ToRadioCb : public BLECharacteristicCallbacks {
-    void onWrite(BLECharacteristic* c) override {
-        std::string v((const char*)c->getData(), c->getLength());
-        portENTER_CRITICAL(&mux);
-        if (toDevice.size() < 32) toDevice.push_back(v);
-        portEXIT_CRITICAL(&mux);
+class ToRadioCb : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* c) override {
+        NimBLEAttValue v = c->getValue();
+        std::string m((const char*)v.data(), v.length());
+        std::lock_guard<std::mutex> lock(mtx);
+        if (toDevice.size() < 32) toDevice.push_back(m);
     }
 };
-class FromRadioCb : public BLECharacteristicCallbacks {
-    void onRead(BLECharacteristic* c) override {
+class FromRadioCb : public NimBLECharacteristicCallbacks {
+    void onRead(NimBLECharacteristic* c) override {
         std::string v;
-        portENTER_CRITICAL(&mux);
-        if (!toApp.empty()) {
-            v = toApp.front();
-            toApp.pop_front();
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!toApp.empty()) {
+                v = toApp.front();
+                toApp.pop_front();
+                appReads = appReads + 1;
+            }
         }
-        portEXIT_CRITICAL(&mux);
-        c->setValue((uint8_t*)v.data(), v.size());
+        c->setValue((const uint8_t*)v.data(), v.size());
     }
 };
 ServerCb serverCb;
 ToRadioCb toRadioCb;
 FromRadioCb fromRadioCb;
 
-}  // namespace
-
 // Advertising, set out by hand so that it fits: the Meshtastic service in the
 // advertisement itself (the phone apps scan for exactly that UUID) and the
 // name in the scan response.
 void advertise() {
-    BLEAdvertising* adv = BLEDevice::getAdvertising();
-    BLEAdvertisementData data;
-    data.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
-    data.setCompleteServices(BLEUUID(kMeshService));
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    NimBLEAdvertisementData data;
+    data.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+    data.setCompleteServices(NimBLEUUID(kMeshService));
     adv->setAdvertisementData(data);
-    BLEAdvertisementData scan;
+    NimBLEAdvertisementData scan;
     scan.setName(deviceName);
     adv->setScanResponseData(scan);
     adv->setScanResponse(true);
     adv->setMinPreferred(0x06);     // helps phones connect
     adv->setMaxPreferred(0x12);
-    BLEDevice::startAdvertising();
+    NimBLEDevice::startAdvertising();
 }
+
+// Nothing uses Bluetooth any more: stop the stack and give its RAM back.
+void releaseIfIdle() {
+    if (!stackUp || meshUp || wanted || task) return;
+    NimBLEDevice::deinit(true);         // also deletes the server and the client
+    server = nullptr;
+    fromNumChar = nullptr;
+    client = nullptr;
+    chr = nullptr;
+    stackUp = false;
+}
+
+}  // namespace
 
 void meshStart() {
     if (meshUp) return;
-    stack();
-    if (!BLEDevice::getInitialized()) return;     // no memory for the Bluetooth stack: stay off
+    if (!stack()) return;
     if (server) {                   // started before and stopped: only advertise again
         advertise();
         meshUp = true;
         return;
     }
-    BLEDevice::setMTU(512);
-    // The Android app bonds with the node; allow that without a PIN (no display
-    // pairing dialog on the Cardputer: "just works").
-    BLESecurity* security = new BLESecurity();
-    security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);
-    security->setCapability(ESP_IO_CAP_NONE);
-    security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
-    server = BLEDevice::createServer();
+    server = NimBLEDevice::createServer();
     server->setCallbacks(&serverCb);
-    BLEService* svc = server->createService(BLEUUID(kMeshService), 20);
-    BLECharacteristic* to = svc->createCharacteristic(kToRadio, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+    server->advertiseOnDisconnect(false);       // tick() decides (not after meshStop)
+    NimBLEService* svc = server->createService(kMeshService);
+    NimBLECharacteristic* to = svc->createCharacteristic(kToRadio, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
     to->setCallbacks(&toRadioCb);
-    BLECharacteristic* from = svc->createCharacteristic(kFromRadio, BLECharacteristic::PROPERTY_READ);
+    NimBLECharacteristic* from = svc->createCharacteristic(kFromRadio, NIMBLE_PROPERTY::READ);
     from->setCallbacks(&fromRadioCb);
-    fromNumChar = svc->createCharacteristic(kFromNum, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-    fromNumChar->addDescriptor(new BLE2902());
+    fromNumChar = svc->createCharacteristic(kFromNum, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
     uint32_t zero = 0;
     fromNumChar->setValue(zero);
     svc->start();
     advertise();
     meshUp = true;
+    stackCost = heapBefore > sys::freeHeap() ? heapBefore - sys::freeHeap() : 0;
+    if (sys::freeHeap() < kKeepFree) {      // it fits, but leaves too little: off again
+        meshStop();
+        stackError = noMemory();
+    }
 }
 
 void meshStop() {
     if (!meshUp) return;
-    BLEDevice::stopAdvertising();
-    if (server && appConnected) server->disconnect(server->getConnId());
+    NimBLEDevice::stopAdvertising();
+    if (server)
+        for (uint16_t id : server->getPeerDevices()) server->disconnect(id);
     meshUp = false;
+    appConnected = false;
+    phoneapi::reset();
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        toDevice.clear();
+        toApp.clear();
+    }
+    releaseIfIdle();
 }
 
 bool meshConnected() { return meshUp && appConnected; }
 bool meshAdvertising() { return meshUp && !appConnected; }
 std::string meshName() { return deviceName; }
+std::string meshStatus() { return stackError; }
+size_t ramUsed() { return stackUp ? stackCost : 0; }
+uint32_t appRead() { return appReads; }
 
 void tick() {
-    if (!meshUp) return;
+    if (!meshUp) {
+        releaseIfIdle();            // the IC-705 link has ended too
+        return;
+    }
     if (appLeft) {
         appLeft = false;
+        appReads = 0;
         phoneapi::reset();
-        portENTER_CRITICAL(&mux);
-        toDevice.clear();
-        toApp.clear();
-        portEXIT_CRITICAL(&mux);
-        BLEDevice::startAdvertising();          // ready for the next connection
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            toDevice.clear();
+            toApp.clear();
+        }
+        NimBLEDevice::startAdvertising();       // ready for the next connection
     }
     for (;;) {
         std::string m;
-        portENTER_CRITICAL(&mux);
-        bool have = !toDevice.empty();
-        if (have) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (toDevice.empty()) break;
             m = toDevice.front();
             toDevice.pop_front();
         }
-        portEXIT_CRITICAL(&mux);
-        if (!have) break;
         phoneapi::handleToRadio(m);
     }
     phoneapi::tick();
-    std::string f;
-    while (phoneapi::nextFromRadio(f)) {
-        portENTER_CRITICAL(&mux);
-        toApp.push_back(f);
-        while (toApp.size() > 120) toApp.pop_front();
-        portEXIT_CRITICAL(&mux);
+    // Replies go over as the app reads them (a long node list waits in
+    // phoneapi, nothing is dropped). The app reads until it gets an empty
+    // answer, then waits for a FromNum notification: one goes out whenever
+    // new replies are handed over, also the rest of a long list.
+    bool handed = false;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (toApp.size() >= kToAppMax) break;
+        }
+        std::string f;
+        if (!phoneapi::nextFromRadio(f)) break;
+        std::lock_guard<std::mutex> lock(mtx);
+        toApp.push_back(std::move(f));
+        handed = true;
     }
     uint32_t num = phoneapi::fromNum();
-    if (num != notifiedNum && appConnected && fromNumChar) {
+    if ((handed || num != notifiedNum) && appConnected && fromNumChar) {
         notifiedNum = num;
         fromNumChar->setValue(num);
         fromNumChar->notify();

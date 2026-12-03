@@ -16,6 +16,7 @@ namespace mesh {
 struct Node {
     uint32_t id = 0;
     std::string longName, shortName;
+    std::string publicKey;      // the node's own, as it announced it (passed on to the phone app)
     uint32_t lastHeardMs = 0;
     float snr = 0, rssi = 0;
     int hops = 0;               // relays between that node and us on the last packet

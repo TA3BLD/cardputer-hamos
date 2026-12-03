@@ -67,6 +67,12 @@ int main(int argc, char** argv) {
     CHECK(release::parse(named, info) && info.version == "1.1.0" && info.size == 2615264 && info.downloadUrl.find("hamOS_1_1.bin") != std::string::npos);
     CHECK(!release::parse(R"({"tag_name":"v1.1.0","assets":[{"name":"hamOS_0x0.bin","size":5,"browser_download_url":"x"}]})", info));
     CHECK(release::isAppAsset("HamOS_2_0_1.bin") && !release::isAppAsset("hamos-full.bin") && !release::isAppAsset("hamOS_1_1.zip"));
+    // from 1.2: hamOS_1_2_APP.bin (the update) and hamOS_1_2_flash_at_0x0.bin (the complete image)
+    CHECK(release::isAppAsset("hamOS_1_2_APP.bin") && !release::isAppAsset("hamOS_1_2_flash_at_0x0.bin"));
+    const char* v12 = R"({"tag_name":"v1.2.0","assets":[
+      {"name":"hamOS_1_2_flash_at_0x0.bin","size":2312768,"browser_download_url":"https://x/hamOS_1_2_flash_at_0x0.bin"},
+      {"name":"hamOS_1_2_APP.bin","size":2247232,"browser_download_url":"https://x/hamOS_1_2_APP.bin"}]})";
+    CHECK(release::parse(v12, info) && info.size == 2247232 && info.downloadUrl == "https://x/hamOS_1_2_APP.bin");
 
     // XML
     std::string hq = "<?xml version=\"1.0\"?><HamQTH version=\"2.8\"><search><callsign>ok7an</callsign><nick>Petr</nick>"

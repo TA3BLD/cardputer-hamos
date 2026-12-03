@@ -43,6 +43,7 @@ public:
         audio::stopCapture();
         decoder_.reset();
         encoder_.reset();
+        std::vector<uint8_t>().swap(txRow_);
     }
 
     bool onBack() override {

@@ -7,11 +7,13 @@ namespace audio {
 
 static bool isCapturing = false;
 static uint32_t captureRate = 8000;
-static int16_t blocks[4][BLOCK];
+// The microphone and speaker buffers (8 KB) are taken when a sound app first
+// needs them and given back by release() once nothing plays or records.
+static int16_t (*blocks)[BLOCK] = nullptr;     // [4][BLOCK]
 static int blockIndex = 0;
 
 constexpr size_t CHUNK = 1024;
-static int16_t chunks[3][CHUNK];        // one playing, one queued, one being filled
+static int16_t (*chunks)[CHUNK] = nullptr;     // [3][CHUNK]: one playing, one queued, one being filled
 static int chunkIndex = 0;
 static Source source = nullptr;
 static void* sourceUser = nullptr;
@@ -23,6 +25,7 @@ static size_t clipPos = 0;
 
 bool startCapture(uint32_t sampleRate) {
     if (isCapturing) stopCapture();
+    if (!blocks) blocks = new int16_t[4][BLOCK];   // std::bad_alloc: the app's memory guard takes it
     M5Cardputer.Speaker.end();
     auto cfg = M5Cardputer.Mic.config();
     cfg.sample_rate = sampleRate;
@@ -55,6 +58,7 @@ const int16_t* capture() {
 
 void play(Source src, void* user, uint32_t sampleRate) {
     if (isCapturing) stopCapture();
+    if (src && !chunks) chunks = new int16_t[3][CHUNK];
     M5Cardputer.Speaker.stop();
     source = src;
     sourceUser = user;
@@ -79,6 +83,14 @@ void play(std::vector<int16_t>&& samples, uint32_t sampleRate) {
 }
 
 bool playing() { return isPlaying; }
+
+void release() {
+    if (isCapturing || isPlaying || M5Cardputer.Speaker.isPlaying(0)) return;
+    delete[] blocks;
+    blocks = nullptr;
+    delete[] chunks;
+    chunks = nullptr;
+}
 
 void stopPlaying() {
     source = nullptr;
